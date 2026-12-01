@@ -119,7 +119,7 @@ root [http://gitlab.my.com]
 
 ```bash
 usage: gitlabber [-h] [-t token] [-T] [-u url] [--verbose] [-p] [--print-format {json,yaml,tree}] [-n {name,path}] [-m {ssh,http}]
-                [-a {include,exclude,only}] [-i csv] [-x csv] [-c N] [--api-concurrency N] [-r] [-F] [-d] [-s] [-g term] [-U] [-o options] [--version] [--store-token]
+                [-a {include,exclude,only}] [-i csv] [-x csv] [-c N] [--api-concurrency N] [-r] [-F] [-d] [-s] [-g term] [-U] [-o options] [--version] [--store-token] [--check]
                 [dest]
 
 Gitlabber - clones or pulls entire groups/projects tree from gitlab
@@ -162,6 +162,7 @@ options:
                         provide additional options as csv for the git command
 --version             print the version
 --store-token         store token securely in OS keyring (requires keyring package)
+--check               compare local directory against the selected GitLab tree without cloning or pulling (read-only; implies --fail-fast, exits 1 on differences or errors)
 ```
 
 ### Examples
@@ -202,6 +203,9 @@ gitlabber --store-token -u https://gitlab.com
 
 # Use stored token (no -t flag needed)
 gitlabber -u https://gitlab.com .
+
+# Check local directory against GitLab tree (read-only):
+gitlabber --check -u https://gitlab.com .
 ```
 
 ## Common Use Cases
@@ -249,7 +253,7 @@ export GIT_PYTHON_TRACE='full'
 * `git.exc.GitCommandError: Cmd('git') failed due to: exit code(128)` OR `ERROR: The project you were looking for could not be found or you don't have permission to view it.`: if you are using Git's SSH method, follow the [SSH Guide](https://docs.gitlab.com/ee/user/ssh.html) from Gitlab and ensure you have your SSH key in Gitlab for clone or use the HTTP method (`-m http` flag)
 
 ## Known Limitations
-* Renaming, moving and deleting projects: Gitlabber doesn't maintain local tree state (projects and groups). For that reason is does not rename move or delete local projects when they are modified on the server. When projects are moved or renamed, Gitlabber will clone them again under their new name or location. When deleted, Gitlabber will not delete the local project.
+* Renaming, moving and deleting projects: Gitlabber doesn't maintain local tree state (projects and groups). For that reason it does not rename, move or delete local projects when they are modified on the server. When projects are moved or renamed, Gitlabber will clone them again under their new name or location. When deleted, Gitlabber will not delete the local project. You can use `--check` for a read-only comparison of a local directory against the selected GitLab tree by expected local path; review the output before removing anything yourself, as filters affect which projects are in the selected tree.
 * Folder naming strategy: Consecutively running Gitlabber with different values for the `-n` parameter will produce undesirable results. Use the same value as previous runs, or simply don't change it from the default (project name).
 * If you're going to clone a large number of projects, observe rate limits [for gitlab.com](https://docs.gitlab.com/ee/user/gitlab_com/index.html#gitlabcom-specific-rate-limits/), and [for on-premise installations](https://docs.gitlab.com/ee/security/rate_limits.html).
 

@@ -3,6 +3,9 @@
 <!--next-version-placeholder-->
 ## [Unreleased]
 
+### Added
+- **`--check` CLI flag**: Read-only comparison of a local directory against the selected GitLab tree by expected local path. Reports projects missing locally and local repositories that are not in the selected tree. Exits with 1 on differences, a tree with no projects, or if the tree cannot be loaded completely (implies `--fail-fast`)
+
 ## [2.1.2] - 2026-09-26
 
 ### Security

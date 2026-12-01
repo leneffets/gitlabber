@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+from pathlib import Path
 from typing import Optional
 
 import typer
@@ -18,7 +19,9 @@ import typer
 from . import __version__ as VERSION
 from .archive import ArchivedResults
 from .auth import TokenAuthProvider
+from .check import print_check_report
 from .config import GitlabberConfig, GitlabberSettings
+from .exceptions import GitlabberTreeError
 from .format import PrintFormat
 from .gitlab_tree import GitlabTree
 from .method import CloneMethod
@@ -220,6 +223,7 @@ def run_gitlabber(
     git_options: Optional[str],
     fail_fast: bool,
     settings: GitlabberSettings,
+    check: bool = False,
 ) -> None:
     """Execute the main gitlabber workflow.
     
@@ -227,7 +231,7 @@ def run_gitlabber(
     - Validates required parameters (token, URL)
     - Creates configuration from CLI args and environment settings
     - Builds the GitLab project tree
-    - Either prints the tree or synchronizes repositories
+    - Prints the tree, checks a local directory, or synchronizes repositories
     
     Args:
         dest: Destination directory for cloned repositories
@@ -254,10 +258,19 @@ def run_gitlabber(
         git_options: Additional git options as comma-separated string
         fail_fast: Exit immediately on discovery errors
         settings: Settings loaded from environment variables
+        check: Compare local directory against the selected tree (read-only)
         
     Raises:
         typer.Exit: If required parameters are missing or tree is empty
     """
+    if check and print_tree_only:
+        typer.secho(
+            "--check and --print cannot be combined.",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(2)
+
     url_value = _require(
         url or settings.url,
         "Please specify a valid gitlab base url with -u/--url or the GITLAB_URL environment variable.",
@@ -272,6 +285,16 @@ def run_gitlabber(
         )
         raise typer.Exit(1)
 
+    if check:
+        target = Path(dest or ".")
+        if target.exists() and not target.is_dir():
+            typer.secho(
+                f"Check aborted: destination exists and is not a directory: {target}",
+                fg=typer.colors.RED,
+                err=True,
+            )
+            raise typer.Exit(1)
+
     method_value = method or settings.method or CloneMethod.SSH
     naming_value = naming or settings.naming or FolderNaming.NAME
     includes_value = _split_csv(include)
@@ -282,6 +305,8 @@ def run_gitlabber(
         excludes_value = settings.excludes
     concurrency_value = concurrency or settings.concurrency or 1
     api_concurrency_value = api_concurrency or settings.api_concurrency or 5
+    # A partial tree would make the comparison misleading.
+    effective_fail_fast = fail_fast or check
 
     config_logging(verbose, print_tree_only)
 
@@ -303,7 +328,8 @@ def run_gitlabber(
             "hide_token": hide_token,
             "user_projects": user_projects,
             "group_search": group_search,
-            "fail_fast": fail_fast,
+            "fail_fast": effective_fail_fast,
+            "check": check,
         },
     )
 
@@ -329,15 +355,38 @@ def run_gitlabber(
         group_search=group_search,
         git_options=git_options,
         auth_provider=auth_provider,
-        fail_fast=fail_fast,
+        fail_fast=effective_fail_fast,
     )
 
     tree = GitlabTree(config=config)
-    tree.load_tree()
+    try:
+        tree.load_tree()
+    except GitlabberTreeError as e:
+        if not check:
+            raise
+        typer.secho(
+            f"Check aborted, could not load the full tree: {e}",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(1)
 
     if print_tree_only:
         # In print mode, allow empty trees to be printed (user might want to see empty result)
         tree.print_tree(print_format)
+    elif check:
+        if not tree.has_projects():
+            typer.secho(
+                "Check aborted: the selected tree has no projects "
+                "(check your filters or permissions).",
+                fg=typer.colors.RED,
+                err=True,
+            )
+            raise typer.Exit(1)
+        result = tree.check_tree(dest or ".")
+        print_check_report(result)
+        if result.has_differences:
+            raise typer.Exit(1)
     else:
         # In sync mode, empty tree is an error
         if tree.is_empty():
@@ -506,6 +555,14 @@ def cli(
         "--mirror",
         help="Create bare mirror repositories (for backups, automatically uses fetch)",
     ),
+    check: bool = typer.Option(
+        False,
+        "--check",
+        help=(
+            "Compare local directory against the selected GitLab tree without cloning or "
+            "pulling (read-only; implies --fail-fast, exits 1 on differences or errors)"
+        ),
+    ),
 ) -> None:
     """Main CLI command for gitlabber.
     
@@ -578,6 +635,7 @@ def cli(
         git_options=git_options,
         fail_fast=fail_fast,
         settings=settings,
+        check=check,
     )
 
 
