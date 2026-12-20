@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
-from typing import Optional
+from typing import NoReturn, Optional
 
 import typer
 from pydantic import ValidationError
@@ -19,8 +19,9 @@ from pydantic import ValidationError
 from . import __version__ as VERSION
 from .archive import ArchivedResults
 from .auth import TokenAuthProvider
+from .check import print_check_report, validate_check_dest
 from .config import GitlabberConfig, GitlabberSettings
-from .exceptions import GitlabberError
+from .exceptions import GitlabberError, GitlabberTreeError
 from .format import PrintFormat
 from .gitlab_tree import GitlabTree
 from .method import CloneMethod
@@ -58,12 +59,16 @@ def _validate_api_concurrency(value: int) -> int:
     return value
 
 
-def _exit_with_error(message: str, suggestion: Optional[str] = None) -> None:
-    """Print an error (and optional suggestion) to stderr and exit with 1."""
+def _exit_with_error(
+    message: str,
+    suggestion: Optional[str] = None,
+    exit_code: int = 1,
+) -> NoReturn:
+    """Print an error (and optional suggestion) to stderr and exit."""
     typer.secho(mask_credentials(message), err=True)
     if suggestion:
         typer.secho(f"\n💡 Suggestion: {suggestion}", err=True)
-    raise typer.Exit(1)
+    raise typer.Exit(exit_code)
 
 
 def _format_validation_error(error: ValidationError) -> str:
@@ -155,7 +160,7 @@ def _version_callback(value: bool) -> None:
         sys.exit(0)
 
 
-def _require(value: Optional[str], message: str) -> str:
+def _require(value: Optional[str], message: str, exit_code: int = 1) -> str:
     if not value:
         from .exceptions import format_error_with_suggestion
         error_msg, suggestion = format_error_with_suggestion(
@@ -166,7 +171,7 @@ def _require(value: Optional[str], message: str) -> str:
         typer.secho(error_msg, err=True)
         if suggestion:
             typer.secho(f"\n💡 Suggestion: {suggestion}", err=True)
-        raise typer.Exit(1)
+        raise typer.Exit(exit_code)
     return value
 
 
@@ -175,6 +180,7 @@ def _resolve_token(
     url: Optional[str],
     settings: GitlabberSettings,
     required: bool = True,
+    exit_code: int = 1,
 ) -> Optional[str]:
     """Resolve token from various sources in priority order.
     
@@ -222,7 +228,7 @@ def _resolve_token(
     typer.secho(error_msg, err=True)
     if suggestion:
         typer.secho(f"\n💡 {suggestion}", err=True)
-    raise typer.Exit(1)
+    raise typer.Exit(exit_code)
 
 
 def run_gitlabber(
@@ -252,6 +258,7 @@ def run_gitlabber(
     fail_fast: bool,
     settings: GitlabberSettings,
     api_rate_limit: Optional[int] = None,
+    check: bool = False,
 ) -> None:
     """Execute the main gitlabber workflow.
     
@@ -259,7 +266,7 @@ def run_gitlabber(
     - Validates required parameters (token, URL)
     - Creates configuration from CLI args and environment settings
     - Builds the GitLab project tree
-    - Either prints the tree or synchronizes repositories
+    - Prints the tree, checks a local directory, or synchronizes repositories
     
     Args:
         dest: Destination directory for cloned repositories
@@ -287,10 +294,16 @@ def run_gitlabber(
         git_options: Additional git options as comma-separated string
         fail_fast: Exit immediately on discovery errors
         settings: Settings loaded from environment variables
+        check: Compare local directory against the selected tree (read-only)
         
     Raises:
         typer.Exit: If required parameters are missing or tree is empty
     """
+    if check and print_tree_only:
+        _exit_with_error("--check and --print cannot be combined.", exit_code=2)
+
+    error_exit_code = 2 if check else 1
+
     # With -f/--file the tree comes from the file: GitLab is not queried, so
     # url and token are optional (the token is still used for HTTP clones).
     if file:
@@ -299,16 +312,32 @@ def run_gitlabber(
         url_value = _require(
             url or settings.url,
             "Please specify a valid gitlab base url with -u/--url or the GITLAB_URL environment variable.",
+            exit_code=error_exit_code,
         )
     
     # Resolve token with priority: CLI -> Stored -> Env var
-    token_value = _resolve_token(token, url_value, settings, required=not file) or ""
+    token_value = (
+        _resolve_token(
+            token,
+            url_value,
+            settings,
+            required=not file,
+            exit_code=error_exit_code,
+        )
+        or ""
+    )
     if not print_tree_only and dest is None and not user_projects:
         typer.secho(
             "Please specify a destination for the gitlab tree.",
             err=True,
         )
-        raise typer.Exit(1)
+        raise typer.Exit(error_exit_code)
+
+    if check:
+        try:
+            validate_check_dest(dest or ".")
+        except GitlabberError as error:
+            _exit_with_error(error.message, error.suggestion, exit_code=2)
 
     method_value = method or settings.method or CloneMethod.SSH
     naming_value = naming or settings.naming or FolderNaming.NAME
@@ -321,6 +350,8 @@ def run_gitlabber(
     concurrency_value = concurrency or settings.concurrency or 1
     api_concurrency_value = api_concurrency or settings.api_concurrency or 5
     api_rate_limit_value = api_rate_limit or settings.api_rate_limit
+    # A partial tree would make the comparison misleading.
+    effective_fail_fast = fail_fast or check
 
     config_logging(verbose, print_tree_only)
 
@@ -342,7 +373,8 @@ def run_gitlabber(
             "hide_token": hide_token,
             "user_projects": user_projects,
             "group_search": group_search,
-            "fail_fast": fail_fast,
+            "fail_fast": effective_fail_fast,
+            "check": check,
         },
     )
 
@@ -370,10 +402,10 @@ def run_gitlabber(
             group_search=group_search,
             git_options=git_options,
             auth_provider=auth_provider,
-            fail_fast=fail_fast,
+            fail_fast=effective_fail_fast,
         )
     except ValidationError as error:
-        _exit_with_error(_format_validation_error(error))
+        _exit_with_error(_format_validation_error(error), exit_code=error_exit_code)
 
     try:
         tree = GitlabTree(config=config)
@@ -382,6 +414,17 @@ def run_gitlabber(
         if print_tree_only:
             # In print mode, allow empty trees to be printed (user might want to see empty result)
             tree.print_tree(print_format)
+        elif check:
+            if not tree.has_projects():
+                _exit_with_error(
+                    "Check aborted: the selected tree has no projects "
+                    "(check your filters or permissions).",
+                    exit_code=2,
+                )
+            result = tree.check_tree(dest or ".")
+            print_check_report(result)
+            if result.has_differences:
+                raise typer.Exit(1)
         else:
             # In sync mode, empty tree is an error
             if tree.is_empty():
@@ -395,7 +438,12 @@ def run_gitlabber(
                 raise typer.Exit(1)
             tree.sync_tree(dest or ".")
     except GitlabberError as error:
-        _exit_with_error(error.message, error.suggestion)
+        if check and isinstance(error, GitlabberTreeError):
+            detail = error.message.removeprefix("Failed to load tree: ")
+            message = f"Check aborted, could not load the full tree: {detail}"
+        else:
+            message = error.message
+        _exit_with_error(message, error.suggestion, exit_code=error_exit_code)
 
 
 @app.command()
@@ -559,6 +607,15 @@ def cli(
         "--mirror",
         help="Create bare mirror repositories (for backups, automatically uses fetch)",
     ),
+    check: bool = typer.Option(
+        False,
+        "--check",
+        help=(
+            "Compare local directory against the selected GitLab tree without cloning or "
+            "pulling (read-only; implies --fail-fast; exits 0 in sync, 1 on differences, "
+            "2 on errors)"
+        ),
+    ),
 ) -> None:
     """Main CLI command for gitlabber.
     
@@ -575,7 +632,7 @@ def cli(
     try:
         settings = GitlabberSettings()
     except ValidationError as error:
-        _exit_with_error(_format_validation_error(error))
+        _exit_with_error(_format_validation_error(error), exit_code=2 if check else 1)
     
     # Handle token storage
     if store_token:
@@ -635,6 +692,7 @@ def cli(
         git_options=git_options,
         fail_fast=fail_fast,
         settings=settings,
+        check=check,
     )
 
 
